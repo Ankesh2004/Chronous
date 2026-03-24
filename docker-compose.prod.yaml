@@ -1,0 +1,263 @@
+# production compose - meant for a single AWS EC2 instance
+# usage: docker compose -f docker-compose.prod.yaml --env-file .env up -d --build
+
+services:
+  # --- our go services ---
+
+  jqrelay:
+    build:
+      context: ./jqrelay
+      dockerfile: ../Dockerfile
+    command:
+      - "-brokers=kafka:9092"
+      - "-redis-url=redis:6379"
+      - "-consul-url=consul:8500"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+      - OTEL_SERVICE_NAME=chronous-jqrelay
+    depends_on:
+      kafka:
+        condition: service_started
+      redis:
+        condition: service_started
+      consul:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${JQRELAY_MEMORY_LIMIT:-128M}
+    networks:
+      - internal
+
+  kafkagate:
+    build:
+      context: ./kafkagate
+      dockerfile: ../Dockerfile
+    command:
+      - "-brokers=kafka:9092"
+      - "-port=${KAFKAGATE_PORT:-8000}"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+      - OTEL_SERVICE_NAME=chronous-kafkagate
+    depends_on:
+      kafka:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${KAFKAGATE_MEMORY_LIMIT:-128M}
+    # not exposing to host — nginx talks to it over the internal docker network
+    expose:
+      - "${KAFKAGATE_PORT:-8000}"
+    networks:
+      - internal
+
+  worker:
+    build:
+      context: ./worker
+      dockerfile: ../Dockerfile
+    command:
+      - "-redis-url=redis:6379"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+      - OTEL_SERVICE_NAME=chronous-worker
+    depends_on:
+      redis:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${WORKER_MEMORY_LIMIT:-128M}
+    networks:
+      - internal
+
+  # --- infra services ---
+
+  kafka:
+    image: bitnamilegacy/kafka:3.5.2-debian-12-r9
+    volumes:
+      - kafka_data:/bitnami
+    environment:
+      # kraft mode - no zookeeper needed
+      - KAFKA_CFG_NODE_ID=0
+      - KAFKA_CFG_PROCESS_ROLES=controller,broker
+      - KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=0@kafka:9093
+      # listeners
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://:9092
+      - KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - KAFKA_CFG_INTER_BROKER_LISTENER_NAME=PLAINTEXT
+      # keep kafka from eating all the RAM on a small EC2 instance
+      - KAFKA_HEAP_OPTS=-Xmx${KAFKA_HEAP_MAX:-512m} -Xms${KAFKA_HEAP_MIN:-256m}
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${KAFKA_MEMORY_LIMIT:-768M}
+    networks:
+      - internal
+
+  redis:
+    image: redis:alpine
+    volumes:
+      - redis_data:/data
+    # save snapshots so we don't lose queued jobs on restart
+    command: redis-server --save 60 1 --loglevel warning
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${REDIS_MEMORY_LIMIT:-64M}
+    networks:
+      - internal
+
+  consul:
+    image: hashicorp/consul
+    command:
+      - agent
+      - "-server"
+      - "-ui"
+      - "-node=server-1"
+      - "-bootstrap-expect=1"
+      - "-client=0.0.0.0"
+    volumes:
+      - consul_data:/consul/data
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${CONSUL_MEMORY_LIMIT:-128M}
+    networks:
+      - internal
+
+  # --- reverse proxy ---
+
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+      - certbot_etc:/etc/letsencrypt:ro
+      - certbot_var:/var/lib/letsencrypt
+    depends_on:
+      - kafkagate
+      - grafana
+    restart: always
+    networks:
+      - internal
+
+  # --- observability (LGTP) ---
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.98.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./deploy/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${OTEL_COLLECTOR_MEMORY_LIMIT:-128M}
+    networks:
+      - internal
+
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-72h}"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${PROMETHEUS_MEMORY_LIMIT:-256M}
+    networks:
+      - internal
+
+  loki:
+    image: grafana/loki:3.0.0
+    command: -config.file=/etc/loki/local-config.yaml
+    volumes:
+      - ./deploy/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - loki_data:/loki
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${LOKI_MEMORY_LIMIT:-256M}
+    networks:
+      - internal
+
+  tempo:
+    image: grafana/tempo:2.4.1
+    command: -config.file=/etc/tempo.yaml
+    volumes:
+      - ./deploy/tempo-config.yaml:/etc/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${TEMPO_MEMORY_LIMIT:-256M}
+    networks:
+      - internal
+
+  promtail:
+    image: grafana/promtail:2.9.3
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ./deploy/promtail-config.yaml:/etc/promtail/promtail-config.yaml:ro
+    command: -config.file=/etc/promtail/promtail-config.yaml
+    restart: always
+    networks:
+      - internal
+
+  grafana:
+    image: grafana/grafana:11.0.0
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      - GF_SERVER_ROOT_URL=${GRAFANA_ROOT_URL:-http://localhost:3000/grafana/}
+      - GF_SERVER_SERVE_FROM_SUB_PATH=true
+    volumes:
+      - ./deploy/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
+      - grafana_data:/var/lib/grafana
+    restart: always
+    deploy:
+      resources:
+        limits:
+          memory: ${GRAFANA_MEMORY_LIMIT:-256M}
+    networks:
+      - internal
+
+volumes:
+  kafka_data: {}
+  redis_data: {}
+  consul_data: {}
+  certbot_etc: {}
+  certbot_var: {}
+  prometheus_data: {}
+  loki_data: {}
+  tempo_data: {}
+  grafana_data: {}
+
+networks:
+  # all services live here, nothing leaks to the host
+  internal:
+    driver: bridge

@@ -1,0 +1,53 @@
+# OpenTelemetry Collector configuration
+# Receives logs + traces from Go services via OTLP gRPC,
+# forwards logs to Loki and traces to Tempo.
+# Metrics are NOT routed here — Prometheus scrapes Go services directly.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: "0.0.0.0:4317"
+
+processors:
+  batch:
+    timeout: 200ms
+    send_batch_size: 512
+    send_batch_max_size: 1024
+
+  # add resource detection for container metadata
+  resource:
+    attributes:
+      - key: deployment.environment
+        value: production
+        action: upsert
+
+exporters:
+  # Logs → Loki (native OTLP ingestion)
+  otlphttp/loki:
+    endpoint: "http://loki:3100/otlp"
+
+  # Traces → Tempo (OTLP over HTTP)
+  otlphttp/tempo:
+    endpoint: "http://tempo:4318"
+
+  # Debug logging (remove in production once stable)
+  debug:
+    verbosity: basic
+
+service:
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      address: "0.0.0.0:8888"
+
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [resource, batch]
+      exporters: [otlphttp/loki]
+    traces:
+      receivers: [otlp]
+      processors: [resource, batch]
+      exporters: [otlphttp/tempo]

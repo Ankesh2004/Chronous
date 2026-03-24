@@ -1,0 +1,41 @@
+# Loki configuration — single-node, local filesystem storage
+# Retention set to 72h to conserve disk on small EC2 instances
+
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  log_level: warn
+
+common:
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+limits_config:
+  retention_period: 72h
+  ingestion_burst_size_mb: 8
+  ingestion_rate_mb: 4
+
+schema_config:
+  configs:
+    - from: "2020-10-24"
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+compactor:
+  working_directory: /loki/compactor
+  compaction_interval: 10m
+  retention_enabled: false
+  delete_request_store: local
+  delete_request_cancel_period: 24h

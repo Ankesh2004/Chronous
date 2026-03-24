@@ -1,0 +1,26 @@
+# Go binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Mac-specific
+*.DS_Store
+
+# Go build artifacts
+/bin/
+/pkg/
+tmp_build
+
+# Go test artifacts
+*.test
+*.prof
+
+# Secrets / certs
+*.pem
+
+# Environment — .env is secret, never commit it
+# .env.example is safe and should be committed
+.env
+.env.prod
