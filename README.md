@@ -26,6 +26,8 @@ Redis  ──── task_queue → processing_queue (LMOVE, reliable delivery)
 worker  ──── pops from Redis and processes jobs
 ```
 
+ANOTHER ALTERNATE TO KAFKA : https://medium.com/@ArkProtocol1/forget-kafka-this-lightweight-go-queue-handled-2m-messages-per-second-e30e00ac1c9b
+
 ### Services
 
 | Service | What it does |
